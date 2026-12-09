@@ -1,0 +1,10 @@
+# Run outputs (pictures, logs) stay on the Pi
+captures/
+__pycache__/
+*.pyc
+survey_launch.json
+# Secrets
+.env
+*.key
+api.txt
+.anthropic_key

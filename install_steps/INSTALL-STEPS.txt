@@ -1,0 +1,131 @@
+RASPBERRY PI 4 - INSTALL STEP BY STEP  (Ubuntu Server 22.04 64-bit, ROS 2 Humble)
+=================================================================================
+
+Run the steps one by one, in order. Every step ends with a flag:
+
+    ==================================================================
+      STEP 3 - ROS 2 Humble:  ✅ SUCCESSFUL   (18 min 40 s)
+      Next: bash 04_build_tools.sh
+    ==================================================================
+
+or
+
+    ==================================================================
+      STEP 3 - ROS 2 Humble:  ❌ NOT SUCCESSFUL
+      Reason: <what went wrong>
+      Log   : /home/pi/install_logs/step03.log
+      Fix the problem, then run this step again (safe to repeat).
+    ==================================================================
+
+Only go to the next step after ✅ SUCCESSFUL.
+Every step also checks the SD card (no damaged system files) before it says SUCCESSFUL.
+Logs and flags are kept in ~/install_logs/  (ls ~/install_logs  shows all flags).
+
+The Pi's IP below is 192.168.0.171. If it changed: on the Pi type  hostname -I
+
+
+STEP 0 - Copy the files to the Pi (PowerShell on the PC)
+--------------------------------------------------------
+scp -r "E:\Multi Drone\rasberry pi test\install_steps" pi@192.168.0.171:~/
+scp -r "E:\Multi Drone\POC\Rasberry_pi_test\Rasberry_pi_code" pi@192.168.0.171:~/
+
+Then log in. Everything after this is typed on the Pi:
+
+ssh pi@192.168.0.171
+cd ~/install_steps
+
+(Tip: run the steps inside  tmux  so a dropped Wi-Fi does not stop them:
+ type  tmux  first; if ssh drops, log in again and type  tmux attach )
+
+
+STEP 1 - System update                                   (5-15 min)
+--------------------------------------------------------------------
+bash 01_system_update.sh
+
+If it says "a reboot is recommended":  sudo reboot , wait 2 min, ssh again, cd ~/install_steps
+
+
+STEP 2 - Swap file 4 GB (memory for the builds)          (1 min)
+--------------------------------------------------------------------
+bash 02_swap.sh
+
+
+STEP 3 - ROS 2 Humble                                     (15-25 min)
+--------------------------------------------------------------------
+bash 03_ros2_humble.sh
+
+Checks: ROS loads without errors, rclpy imports, a test message is sent and received.
+
+
+STEP 4 - Build tools + Python libraries                   (3-5 min)
+--------------------------------------------------------------------
+bash 04_build_tools.sh
+
+
+STEP 5 - Micro XRCE-DDS Agent (link to PX4)               (20-35 min)
+--------------------------------------------------------------------
+bash 05_xrce_agent.sh
+
+If it fails with "Killed":  JOBS=1 bash 05_xrce_agent.sh
+
+
+STEP 6 - px4_msgs (PX4 message types)                     (30-50 min)
+--------------------------------------------------------------------
+bash 06_px4_msgs.sh
+
+If it fails with "Killed":  JOBS=1 bash 06_px4_msgs.sh
+
+
+STEP 7 - YOLO box detection (PyTorch + ultralytics)       (10-20 min)
+--------------------------------------------------------------------
+bash 07_yolo.sh
+
+Checks: the box model runs on a test image on the Pi.
+(Optional: the drone also flies without YOLO, using  --no-detect )
+
+
+STEP 8 - Load ROS 2 automatically in new terminals        (seconds)
+--------------------------------------------------------------------
+bash 08_bashrc.sh
+source ~/.bashrc
+
+
+STEP 9 - Final check (installs nothing)                   (2-3 min)
+--------------------------------------------------------------------
+bash 09_final_check.sh
+
+✅ SUCCESSFUL here = the Pi is ready to fly drone 0.
+
+
+SEE ALL FLAGS AT ANY TIME
+-------------------------
+ls ~/install_logs
+    step01.SUCCESSFUL  step02.SUCCESSFUL  step03.NOT_SUCCESSFUL ...
+tail -30 ~/install_logs/step03.log        <- the end of one step's log
+
+
+IF A STEP IS NOT SUCCESSFUL
+---------------------------
+Reason says...                              Do this
+"damaged system files" / "read-only"        SD card problem: stop, send the log to Claude
+"Killed"                                    JOBS=1 bash <same step>
+"Could not get lock"                        another install is running: wait, run again
+"internet" / "could not read"               check Wi-Fi: ping -c 3 google.com , run again
+"run 0X_... first"                          do that earlier step first
+anything else                               send  ~/install_logs/stepNN.log  to Claude
+
+
+FLY (after step 9 is SUCCESSFUL)
+--------------------------------
+Terminal 1 (PC, WSL):  make the plan and copy it to the Pi
+  cd "/mnt/e/Multi Drone/POC/Rasberry_pi_test/Remain_five_drone"
+  source /opt/ros/humble/setup.bash && source ~/ros2_ws/install/setup.bash
+  python3 run_five_plus_pi.py --px4-dir ~/PX4-Main/PX4-Autopilot --plan-only --area pent_house
+  scp out/survey_launch.json pi@192.168.0.171:~/Rasberry_pi_code/
+
+Terminal 2 (Pi):
+  cd ~/Rasberry_pi_code
+  bash run_pi.sh --drone 0 --plan survey_launch.json
+
+Terminal 1 (PC, WSL):
+  python3 run_five_plus_pi.py --px4-dir ~/PX4-Main/PX4-Autopilot --reuse-plan --num-drones 6 --pi-ip 192.168.0.171 --pi-port 8888

@@ -1,0 +1,146 @@
+# Raspberry Pi side — fly drone 0 of the 6-drone swarm
+
+This code runs on a Raspberry Pi and flies drone 0. The PC runs Gazebo, all six
+PX4 SITL drones and drones 1-5. The Pi talks to PX4 drone 0 over uXRCE-DDS, the
+same way a companion computer talks to a Pixhawk. It also runs the box YOLO model
+on drone 0's camera.
+
+```
+PC (WSL)                                          Raspberry Pi
+ Gazebo + 6 PX4  --XRCE relay 8888-------------->  MicroXRCEAgent -> pi_drone_node.py
+ pi_link_bridge  --UDP 8990: plan, START,      -->  (flies drone 0, runs YOLO,
+                   camera, box alert, positions     saves every YOLO frame)
+                 <--UDP 8990: Pi status, box alert --
+```
+
+The UDP link works with WSL in its default NAT mode. You don't need to change
+any network settings.
+
+## What happens in a flight
+
+1. The PC sends the plan. The Pi answers `ready` when PX4 and the plan are both OK.
+2. The PC waits for the Pi, then sends **one START**. The drones take off one
+   after another: drone0 at +0 s, drone1 at +3 s, ... drone5 at +15 s.
+3. Every drone flies its rows. The Pi runs YOLO on drone 0's camera and saves
+   every checked frame.
+4. When **any** drone sees the box, it tells the others, and **all 6 return to
+   base and land**.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `install_pi.sh` | **Fresh Pi → ready** in one go: system update, swap, ROS 2, Agent, px4_msgs, YOLO. |
+| `install_steps/` | The same install split into 9 steps, each ending with ✅ SUCCESSFUL / ❌ NOT SUCCESSFUL (see `install_steps/INSTALL-STEPS.txt`). |
+| `run_pi.sh` | Starts `MicroXRCEAgent udp4 -p 8888` (if needed) and the drone node. |
+| `pi_drone_node.py` | Flies drone 0: waits for PX4 + plan + START, takes off, flies its rows, returns, lands. Runs YOLO and shares box alerts. |
+| `show_captures.sh` | Summary of the pictures + a web page to see them from the PC. |
+| `swarm_udp.py` | The PC ↔ Pi UDP link (identical copy on the PC). |
+| `swarm_protocol.py` | Topic names / QoS / frames (identical copy on the PC). |
+| `check_link.sh` | Link test: PX4 topics, data, swarm topics, camera. |
+| `drone_controller.py`, `ros_thread_spin.py`, `gz_compat.py`, `box_detector.py` | Flight control and YOLO helpers. |
+| `models/box_yolo/best.pt` | Trained box YOLO weights. |
+| `ros2_ws_src/px4_msgs/` | The PC's `px4_msgs` (must match the PX4 build). |
+
+## 1. OS
+
+Raspberry Pi 4 (4 GB+): **Ubuntu Server 22.04 LTS (64-bit)**, ROS 2 Humble.
+In Raspberry Pi Imager's settings, set the hostname, user and Wi-Fi, and **enable SSH**.
+
+## 2. Get the code
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+cd ~
+git clone https://github.com/AbdurRouf230/rasberrypi_deployment_repo.git Rasberry_pi_code
+cd ~/Rasberry_pi_code
+```
+
+**Update later** (new code from the repo):
+
+```bash
+cd ~/Rasberry_pi_code && git pull
+```
+
+## 3. Install (once per SD card)
+
+```bash
+bash install_pi.sh            # everything, 1-2 hours
+# or step by step with a SUCCESSFUL flag after each step:
+cd install_steps && cat INSTALL-STEPS.txt
+```
+
+## 4. Fly
+
+**Pi** (start it before or after the PC; it waits):
+
+```bash
+cd ~/Rasberry_pi_code
+bash run_pi.sh --drone 0
+```
+
+**PC** (WSL):
+
+```bash
+cd "/mnt/e/Multi Drone/POC/Rasberry_pi_test/Remain_five_drone"
+source /opt/ros/humble/setup.bash && source ~/ros2_ws/install/setup.bash
+python3 run_five_plus_pi.py --px4-dir ~/PX4-Main/PX4-Autopilot --reuse-plan --num-drones 6 \
+    --pi-ip <PI_IP> --pi-port 8888 --box-in-drone 0
+```
+
+`--box-in-drone 0` puts the box on drone 0's rows: the Pi's YOLO must find it and
+recall everyone. Leave it out to keep the box at a random place.
+
+Expected on the Pi:
+
+```
+🔗 PC link connected from ...
+📋 Plan received from PC: area pent_house rows 1-2
+✅ Ready. Waiting for START from the PC (all drones take off in order)
+▶️  PC says START (my take-off slot: +0s)
+🧠 YOLO frame 10: 0 hit(s) in 900 ms (saved in yolo_frames/)
+📦 BOX DETECTED on the Pi (conf 0.87) — /swarm/box_found sent, returning to base
+✅ On the ground
+📷 Camera frames received: 412 | YOLO ran on 95 frame(s), 3 with a box | box found by: drone0
+```
+
+Expected on the PC: `🍓 Raspberry Pi drone is ready — starting all drones`,
+`🚦 Synchronized start: drone0 +0s, drone1 +3s, ...`,
+`📦 Box found by the Raspberry Pi (drone0) — recalling all drones`.
+
+Options for `run_pi.sh`: `--start auto` (don't wait for START), `--no-detect`,
+`--detect-period 1`, `--save-frames 5` (save every 5th frame), `--altitude 12`,
+`--link-port 8990`.
+Ctrl+C lands the drone first (press Ctrl+C twice to quit at once).
+
+## 5. See the pictures the Pi took
+
+```bash
+bash show_captures.sh
+```
+
+It prints a summary of the latest flight and starts a small web page. Open the
+address it prints (for example `http://192.168.0.171:8000/`) in the PC's browser
+and click through `drone1/yolo_frames/`:
+
+- `frame_0001_nohit.jpg` … are the frames YOLO checked.
+- `frame_0042_HIT.jpg` has a green box around the box YOLO found.
+- `yolo_hit_<time>_bbox.png` is the frame that recalled the swarm.
+- `yolo_log.csv` has one line per YOLO run: time, hits, confidence, ms, position.
+
+Other options:
+- Summary only: `bash show_captures.sh --list`
+- Copy everything to the PC (PowerShell): `scp -r pi@<PI_IP>:~/Rasberry_pi_code/captures .`
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| PC: `Pi link: ... NOTHING received from the Pi` | `run_pi.sh` not running, wrong `--pi-ip`, or the Pi's firewall: `sudo ufw allow 8990/udp` |
+| PC waits `for the Raspberry Pi drone to be ready` | On the Pi: `bash run_pi.sh --drone 0`; check that it prints `PX4 /px4_0 connected` and `Plan received` |
+| Pi: `Waiting for PX4 on /px4_0/fmu/out/...` forever | PC must run with `--pi-ip <this Pi>`; same `--pi-port` as `AGENT_PORT` (8888); see `/tmp/xrce_agent_8888.log` |
+| Pi: `No camera frames` | PC camera relay not running (don't use `--no-camera-relay`), or the link is down (see the first row) |
+| Pi: `Still waiting for START` | The PC is still starting, or an old PC version without `pi_link_bridge.py` |
+| `installed files are damaged`, `UnicodeDecodeError`, `Segmentation fault` | SD card is corrupting data: use a good SanDisk/Samsung card and reinstall |
+| A build stops with `Killed` | Out of memory: `JOBS=1 bash install_pi.sh` |
+| `libGL.so.1: cannot open shared object file` | `sudo apt-get install -y libgl1 libglib2.0-0` |
