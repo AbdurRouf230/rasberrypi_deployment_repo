@@ -133,7 +133,7 @@ class PiLink(Node):
             raise SystemExit(f"❌ UDP port {port} for the PC link is busy ({exc}). Is another "
                              f"pi_drone_node running? Stop it, or use --link-port N on both sides.")
         self._udp_peer = None
-        self._udp_images = su.ImageAssembler()
+        self._udp_images = su.Assembler()
         self.udp_rx = 0
         self._box_sent_udp_at = 0.0
         threading.Thread(target=self._udp_loop, name="pi_udp_link", daemon=True).start()
@@ -148,8 +148,11 @@ class PiLink(Node):
             except OSError:
                 time.sleep(0.2)
                 continue
-            parsed = su.parse(packet, self._udp_images)
+            parsed = su.parse(packet, self._udp_images, addr)
             if not parsed:
+                if su.is_old_version(packet) and not getattr(self, "_old_warned", False):
+                    self._old_warned = True
+                    log("⚠️  The PC runs the OLD link code (swarm_udp.py). Update the PC copy too.")
                 continue
             if self._udp_peer != addr:
                 log(f"🔗 PC link connected from {addr[0]}:{addr[1]}")
@@ -172,10 +175,7 @@ class PiLink(Node):
     def _udp_send(self, kind: str, data: dict):
         if getattr(self, "_udp", None) is None or self._udp_peer is None:
             return
-        try:
-            self._udp.sendto(su.pack_json(kind, data), self._udp_peer)
-        except OSError:
-            pass
+        su.send_all(self._udp, su.pack_json(kind, data), self._udp_peer)
 
     # ── incoming ─────────────────────────────────────────────────────────
     def _on_assignment(self, msg: String):

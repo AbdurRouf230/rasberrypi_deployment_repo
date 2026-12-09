@@ -14,22 +14,30 @@ Windows NAT without any firewall or WSL settings.
         plan, start/rtb/land, box_found,      its state, box_found
         other drones' states, camera JPEG <--
 
-Packets
-    b"SWJ" + JSON {"t": kind, "d": data}      kind: assignment command box state hello
-    b"SWI" + header + JPEG chunk              camera frame (split into chunks)
+Every message is cut into datagrams of at most CHUNK bytes. Bigger UDP packets
+get split by IP (fragments), and the Windows NAT used by WSL drops fragments:
+then small messages (status) arrive but the plan and camera frames never do.
+
+Datagram: b"SWK" + header(msg id, chunk index, chunk count) + part of the body
+Body:     b"J" + JSON {"t": kind, "d": data}   kind: assignment command box state hello
+          b"I" + drone index (1 byte) + JPEG    camera frame
 """
 
 from __future__ import annotations
 
+import itertools
 import json
+import random
 import socket
 import struct
 import time
 from typing import Optional
 
 DEFAULT_PORT = 8990
-CHUNK = 16000                      # bytes of JPEG per datagram
-_IMG_HDR = struct.Struct("!BIHH")  # drone index, frame id, chunk index, chunk count
+CHUNK = 1200                       # bytes per datagram: below any Wi-Fi / VPN MTU, never fragmented
+_HDR = struct.Struct("!IHH")       # message id, chunk index, chunk count
+_MAGIC = b"SWK"
+_ids = itertools.count(random.randrange(1 << 30))
 
 
 def make_socket(bind_port: int = 0) -> socket.socket:
@@ -41,52 +49,84 @@ def make_socket(bind_port: int = 0) -> socket.socket:
     return sock
 
 
-def pack_json(kind: str, data: dict) -> bytes:
-    return b"SWJ" + json.dumps({"t": kind, "d": data}, separators=(",", ":")).encode("utf-8")
+def _chunks(body: bytes) -> list[bytes]:
+    msg_id = next(_ids) & 0xFFFFFFFF
+    parts = [body[i:i + CHUNK] for i in range(0, len(body), CHUNK)] or [b""]
+    return [_MAGIC + _HDR.pack(msg_id, n, len(parts)) + part for n, part in enumerate(parts)]
+
+
+def pack_json(kind: str, data: dict) -> list[bytes]:
+    """-> list of datagrams (send them all)."""
+    return _chunks(b"J" + json.dumps({"t": kind, "d": data}, separators=(",", ":")).encode("utf-8"))
 
 
 def pack_image(index: int, frame_id: int, jpeg: bytes) -> list[bytes]:
-    parts = [jpeg[i:i + CHUNK] for i in range(0, len(jpeg), CHUNK)] or [b""]
-    fid = frame_id & 0xFFFFFFFF
-    return [b"SWI" + _IMG_HDR.pack(index & 0xFF, fid, n, len(parts)) + part for n, part in enumerate(parts)]
+    """-> list of datagrams (frame_id is unused, kept for compatibility)."""
+    return _chunks(b"I" + bytes([index & 0xFF]) + jpeg)
 
 
-class ImageAssembler:
-    """Rebuilds JPEG frames from chunks; keeps only the newest frame per drone."""
+def send_all(sock: socket.socket, packets: list[bytes], addr) -> int:
+    sent = 0
+    for packet in packets:
+        try:
+            sock.sendto(packet, addr)
+            sent += 1
+        except OSError:
+            break
+    return sent
+
+
+class Assembler:
+    """Puts chunks back together. Incomplete messages are dropped after 3 s."""
 
     def __init__(self):
-        self._parts: dict[int, tuple[int, int, dict[int, bytes], float]] = {}
+        self._parts: dict[tuple, tuple[int, dict[int, bytes], float]] = {}
 
-    def add(self, packet: bytes) -> Optional[tuple[int, bytes]]:
-        if len(packet) < 3 + _IMG_HDR.size:
+    def add(self, packet: bytes, source=None) -> Optional[bytes]:
+        if len(packet) < len(_MAGIC) + _HDR.size or not packet.startswith(_MAGIC):
             return None
-        index, fid, n, count = _IMG_HDR.unpack_from(packet, 3)
-        body = packet[3 + _IMG_HDR.size:]
-        cur = self._parts.get(index)
-        if cur is None or cur[0] != fid:
-            if cur is not None and fid < cur[0] and time.time() - cur[3] < 2.0:
-                return None  # late chunk of an older frame
-            cur = (fid, count, {}, time.time())
-            self._parts[index] = cur
-        cur[2][n] = body
-        if len(cur[2]) == cur[1]:
-            del self._parts[index]
-            return index, b"".join(cur[2][k] for k in range(cur[1]))
+        msg_id, n, count = _HDR.unpack_from(packet, len(_MAGIC))
+        body = packet[len(_MAGIC) + _HDR.size:]
+        if count <= 1:
+            return body
+        key = (source, msg_id)
+        now = time.time()
+        entry = self._parts.get(key)
+        if entry is None:
+            if len(self._parts) > 64:   # forget old incomplete messages
+                for k in [k for k, v in self._parts.items() if now - v[2] > 3.0]:
+                    del self._parts[k]
+            entry = (count, {}, now)
+            self._parts[key] = entry
+        entry[1][n] = body
+        if len(entry[1]) == entry[0]:
+            del self._parts[key]
+            return b"".join(entry[1][k] for k in range(entry[0]))
         return None
 
 
-def parse(packet: bytes, images: ImageAssembler):
-    """-> ("json", kind, data) | ("image", index, jpeg) | None"""
-    if packet.startswith(b"SWJ"):
+# old name, still accepted
+ImageAssembler = Assembler
+
+
+def is_old_version(packet: bytes) -> bool:
+    """True for a datagram from the previous link version (one big datagram per message)."""
+    return packet[:3] in (b"SWJ", b"SWI")
+
+
+def parse(packet: bytes, assembler: Assembler, source=None):
+    """-> ("json", kind, data) | ("image", index, jpeg) | None (incomplete or not ours)"""
+    body = assembler.add(packet, source)
+    if not body:
+        return None
+    if body[:1] == b"J":
         try:
-            msg = json.loads(packet[3:].decode("utf-8"))
+            msg = json.loads(body[1:].decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return None
         if isinstance(msg, dict) and isinstance(msg.get("d"), dict):
             return "json", str(msg.get("t", "")), msg["d"]
         return None
-    if packet.startswith(b"SWI"):
-        done = images.add(packet)
-        if done:
-            return "image", done[0], done[1]
+    if body[:1] == b"I" and len(body) >= 2:
+        return "image", body[1], body[2:]
     return None
