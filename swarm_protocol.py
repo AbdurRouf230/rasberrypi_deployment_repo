@@ -66,7 +66,10 @@ CAMERA_QOS = QoSProfile(
 )
 
 # ── Statuses the Pi drone reports in swarm_state["status"] ────────────────
-FLYING_STATUSES = {"takeoff", "survey", "rtb", "landing"}
+# transit = flying to its own patch, on_station = hovering at the patch start until
+# every drone is there; then the PC sends the "survey" command and all start together.
+FLYING_STATUSES = {"takeoff", "transit", "on_station", "survey", "rtb", "landing"}
+STATION_STATUSES = {"on_station", "survey"}
 FINISHED_STATUSES = {"landed", "done_on_ground", "failed"}
 
 
@@ -84,7 +87,9 @@ def decode(text: str) -> Optional[dict]:
 
 
 def command(cmd: str, target: str = "all", **extra: Any) -> dict:
-    """cmd is one of: start, rtb (return to base + land), land (land in place)."""
+    """cmd is one of: start (take off in your slot and fly to your patch),
+    survey (all drones are on their patches: start the survey rows now),
+    rtb (return to base + land), land (land in place)."""
     return {"cmd": cmd, "target": target, "time": time.time(), **extra}
 
 

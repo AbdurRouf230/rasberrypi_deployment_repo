@@ -11,7 +11,9 @@ The other five drones keep flying from the PC (Remain_five_drone/).
 
 What this node does
   * waits for PX4 (/px4_<i>/fmu/out/...) and for its survey patch;
-  * takes off, flies its lawn-mower rows, returns to its spawn point, lands
+  * takes off in its slot, flies to the start of its patch and hovers there;
+    when every drone is on its patch the PC sends GO ("survey") and all drones
+    fly their lawn-mower rows together; then back to its spawn point and land
     (same offboard DroneController as the PC uses);
   * publishes /px4_<i>/swarm_state at 2 Hz and reads the other drones' states
     to keep clear of them;
@@ -99,6 +101,7 @@ class PiLink(Node):
         self.plan_source = "file" if plan_from_file else None
         self.start_requested = False
         self.start_delay_s = 0.0
+        self.survey_go = False          # PC: every drone is on its patch, survey now
         self.rtb_requested = False
         self.land_requested = False
         self.box_found: dict | None = None
@@ -208,6 +211,11 @@ class PiLink(Node):
             delays = data.get("delays") or {}
             self.start_delay_s = float(delays.get(self.name, data.get("delay_s", 0.0)) or 0.0)
             log(f"▶️  PC says START (my take-off slot: +{self.start_delay_s:.0f}s)")
+        elif cmd == "survey" and not self.survey_go:
+            self.survey_go = True
+            if not self.start_requested:
+                self.start_requested = True      # START was lost: take off now
+            log("🚦 PC says GO: all drones are on their patches — survey starts together")
         elif cmd == "rtb" and not self.rtb_requested:
             self.rtb_requested = True
             log("🏠 PC says RETURN TO BASE")
@@ -428,18 +436,40 @@ class PiMission:
         while time.time() < end and abs(ctrl.current_z) < altitude - 1.0 and not self.aborted():
             time.sleep(0.2)
 
-        # 5. Survey
-        link.status = "survey"
+        # 5. Fly to my patch (first waypoint), full speed
+        link.status = "transit"
         reached = 0
+        north, east = waypoints[0]
+        z = self._safe_z(north, east, -altitude)
+        arrived = False
+        if z is not None and not (self.aborted() or self.recalled()):
+            log(f"➡️  Flying to my patch: waypoint 1/{len(waypoints)} NED ({north:.1f}, {east:.1f}) alt {-z:.1f} m")
+            ctrl.go_to(north, east, z)
+            arrived = self._wait_reached(north, east)
+        if arrived:
+            reached = 1
+            self._save_frame("wp1")
+
+        # 6. Hover there until every drone is on its patch (PC sends GO)
+        go = arrived and not (self.aborted() or self.recalled())
+        if go and self.args.start == "command":
+            go = self._wait_for_go()
+
+        # 7. Survey rows, all drones together
+        if go:
+            link.status = "survey"
+            log(f"🔎 Survey: {len(waypoints) - 1} more waypoint(s) at {self.args.survey_speed:g} m/s, YOLO on")
         for n, (north, east) in enumerate(waypoints):
-            if self.aborted() or self.recalled():
+            if n == 0:
+                continue
+            if not go or self.aborted() or self.recalled():
                 break
             z = self._safe_z(north, east, -altitude)
             if z is None:
                 break
             log(f"➡️  Waypoint {n + 1}/{len(waypoints)} NED ({north:.1f}, {east:.1f}) alt {-z:.1f} m")
-            if n == 0 or self.args.survey_speed <= 0:
-                ctrl.go_to(north, east, z)          # transit to the first row: full speed
+            if self.args.survey_speed <= 0:
+                ctrl.go_to(north, east, z)
                 arrived = self._wait_reached(north, east)
             else:
                 arrived = self._fly_slow(north, east, z, self.args.survey_speed)
@@ -450,13 +480,34 @@ class PiMission:
             + (" — recalled (box found)" if link.box_found else "")
             + (" — recalled by PC" if link.rtb_requested and not link.box_found else ""))
 
-        # 6. Return to spawn and land
+        # 8. Return to spawn and land
         if not self.aborted():
             link.status = "rtb"
             log("🏠 Returning to spawn point")
             ctrl.go_to(home[0], home[1], -altitude)
             self._wait_reached(home[0], home[1], honor_recall=False)
         self._land()
+
+    def _wait_for_go(self) -> bool:
+        """Hover at the patch start until the PC says all drones are on their patches."""
+        link, ctrl = self.link, self.ctrl
+        link.status = "on_station"
+        log("📍 On my patch — hovering until all drones are on theirs (PC sends GO)")
+        start = last = time.time()
+        while not link.survey_go:
+            if self.aborted() or self.recalled():
+                return False
+            if time.time() - start > self.args.station_timeout:
+                log(f"⚠️  No GO from the PC after {self.args.station_timeout:.0f}s — returning to base")
+                return False
+            if time.time() - last > 15:
+                waiting = sorted(n for n, d in link.others.items()
+                                 if d.get("status") not in sp.STATION_STATUSES and d.get("status"))
+                log("⏳ Still waiting for GO" + (f" (not on patch yet: {', '.join(waiting)})" if waiting else ""))
+                last = time.time()
+            rclpy.spin_once(ctrl, timeout_sec=0.0)   # keep streaming the hover setpoint,
+            time.sleep(0.02)                         # but leave the spin lock free for the link node
+        return True
 
     def _safe_z(self, north: float, east: float, z: float):
         """Climb above another drone near the target, like FleetRegistry, in world frame."""
@@ -621,9 +672,14 @@ class BoxWatcher(threading.Thread):
             log(f"⚠️  YOLO not available on the Pi ({box_detector.yolo_status()}). "
                 "Install with: pip3 install --user ultralytics 'numpy<2'. Flying without box detection.")
             return
-        log(f"🧠 YOLO ready: {box_detector.yolo_status()}")
         import numpy as np
         from PIL import Image as PILImage
+        t0 = time.time()
+        try:   # the first inference is slow (~10 s on a Pi): do it now, not over the box
+            box_detector.detect_image(np.zeros((480, 640, 3), dtype=np.uint8), use_yolo=True)
+        except Exception:
+            pass
+        log(f"🧠 YOLO ready: {box_detector.yolo_status()} (warm-up {time.time() - t0:.1f}s)")
 
         self.frames_dir.mkdir(parents=True, exist_ok=True)
         log(f"📷 YOLO frames are saved in {self.frames_dir}")
@@ -700,6 +756,8 @@ def main() -> int:
                         help="Save every Nth YOLO frame in captures/.../yolo_frames (1 = all, 0 = only hits list)")
     parser.add_argument("--start-delay", type=float, default=0.0, help="Extra seconds before take-off")
     parser.add_argument("--altitude", type=float, default=None, help="Override survey altitude (m)")
+    parser.add_argument("--station-timeout", type=float, default=300.0,
+                        help="max seconds to hover on the patch waiting for GO from the PC (then return to base)")
     parser.add_argument("--survey-speed", type=float, default=3.0,
                         help="Speed along the survey rows in m/s, slow enough for YOLO on the Pi "
                              "to check every spot (default 3; 0 = PX4 full speed)")

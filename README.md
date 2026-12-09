@@ -20,9 +20,11 @@ any network settings.
 
 1. The PC sends the plan. The Pi answers `ready` when PX4 and the plan are both OK.
 2. The PC waits for the Pi, then sends **one START**. The drones take off one
-   after another: drone0 at +0 s, drone1 at +3 s, ... drone5 at +15 s.
-3. Every drone flies its rows. The Pi runs YOLO on drone 0's camera and saves
-   every checked frame.
+   after another (drone0 at +0 s, drone1 at +3 s, ... drone5 at +15 s) and each
+   flies to the **start of its own patch** and hovers there.
+3. When **all 6** are on their patches, the PC sends **GO**: all drones start
+   their survey rows **together**. YOLO looks for the box only in this phase.
+   The Pi runs YOLO on drone 0's camera and saves every checked frame.
 4. When **any** drone sees the box, it tells the others, and **all 6 return to
    base and land**.
 
@@ -33,7 +35,7 @@ any network settings.
 | `install_pi.sh` | **Fresh Pi → ready** in one go: system update, swap, ROS 2, Agent, px4_msgs, YOLO. |
 | `install_steps/` | The same install split into 9 steps, each ending with ✅ SUCCESSFUL / ❌ NOT SUCCESSFUL (see `install_steps/INSTALL-STEPS.txt`). |
 | `run_pi.sh` | Starts `MicroXRCEAgent udp4 -p 8888` (if needed) and the drone node. |
-| `pi_drone_node.py` | Flies drone 0: waits for PX4 + plan + START, takes off, flies its rows, returns, lands. Runs YOLO and shares box alerts. |
+| `pi_drone_node.py` | Flies drone 0: waits for PX4 + plan + START, takes off, flies to its patch, hovers until GO, flies its rows, returns, lands. Runs YOLO and shares box alerts. |
 | `show_captures.sh` | Summary of the pictures + a web page to see them from the PC. |
 | `swarm_udp.py` | The PC ↔ Pi UDP link (identical copy on the PC). |
 | `swarm_protocol.py` | Topic names / QoS / frames (identical copy on the PC). |
@@ -52,14 +54,14 @@ In Raspberry Pi Imager's settings, set the hostname, user and Wi-Fi, and **enabl
 ```bash
 sudo apt-get update && sudo apt-get install -y git
 cd ~
-git clone https://github.com/AbdurRouf230/rasberrypi_deployment_repo.git Rasberry_pi_code
-cd ~/Rasberry_pi_code
+git clone https://github.com/AbdurRouf230/rasberrypi_deployment_repo.git
+cd ~/rasberrypi_deployment_repo
 ```
 
 **Update later** (new code from the repo):
 
 ```bash
-cd ~/Rasberry_pi_code && git pull
+cd ~/rasberrypi_deployment_repo && git pull
 ```
 
 ## 3. Install (once per SD card)
@@ -75,7 +77,7 @@ cd install_steps && cat INSTALL-STEPS.txt
 **Pi** (start it before or after the PC; it waits):
 
 ```bash
-cd ~/Rasberry_pi_code
+cd ~/rasberrypi_deployment_repo
 bash run_pi.sh --drone 0
 ```
 
@@ -98,6 +100,10 @@ Expected on the Pi:
 📋 Plan received from PC: area pent_house rows 1-2
 ✅ Ready. Waiting for START from the PC (all drones take off in order)
 ▶️  PC says START (my take-off slot: +0s)
+➡️  Flying to my patch: waypoint 1/4 ...
+📍 On my patch — hovering until all drones are on theirs (PC sends GO)
+🚦 PC says GO: all drones are on their patches — survey starts together
+🔎 Survey: 3 more waypoint(s) at 3 m/s, YOLO on
 🧠 YOLO frame 10: 0 hit(s) in 900 ms (saved in yolo_frames/)
 📦 BOX DETECTED on the Pi (conf 0.87) — /swarm/box_found sent, returning to base
 ✅ On the ground
@@ -106,11 +112,14 @@ Expected on the Pi:
 
 Expected on the PC: `🍓 Raspberry Pi drone is ready — starting all drones`,
 `🚦 Synchronized start: drone0 +0s, drone1 +3s, ...`,
+`📍 On their patches: drone0(Pi) ✓, drone1 transit, ...`,
+`🚦 All drones on their patches (...) — SURVEY STARTS NOW for all drones together`,
 `📦 Box found by the Raspberry Pi (drone0) — recalling all drones`.
 
 Options for `run_pi.sh`: `--start auto` (don't wait for START), `--no-detect`,
 `--detect-period 1`, `--save-frames 5` (save every 5th frame), `--altitude 12`,
-`--link-port 8990`.
+`--link-port 8990`, `--station-timeout 300` (max hover on the patch waiting for GO),
+`--survey-speed 3` (m/s along the rows).
 Ctrl+C lands the drone first (press Ctrl+C twice to quit at once).
 
 ## 5. See the pictures the Pi took
@@ -130,7 +139,7 @@ and click through `drone1/yolo_frames/`:
 
 Other options:
 - Summary only: `bash show_captures.sh --list`
-- Copy everything to the PC (PowerShell): `scp -r pi@<PI_IP>:~/Rasberry_pi_code/captures .`
+- Copy everything to the PC (PowerShell): `scp -r pi@<PI_IP>:~/rasberrypi_deployment_repo/captures .`
 
 ## Troubleshooting
 
