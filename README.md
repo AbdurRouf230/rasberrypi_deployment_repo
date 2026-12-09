@@ -26,7 +26,16 @@ any network settings.
    their survey rows **together**. YOLO looks for the box only in this phase.
    The Pi runs YOLO on drone 0's camera and saves every checked frame.
 4. When **any** drone sees the box, it tells the others, and **all 6 return to
-   base and land**.
+   base and land**. A YOLO hit cut by the picture border is ignored (tree/field
+   edge); the real box is seen whole a frame later.
+
+**If the Wi-Fi link stalls:** PX4 keeps hovering on the last setpoint. The Pi logs
+`No data from PX4 ...` / `PX4 data back ...` and the PC relay logs
+`nothing from the Pi agent ...`. After a stall the row continues where it stopped
+(nothing is skipped). If the Pi drone does not get closer to home for 20 s after
+the box is found, the PC switches PX4 itself to **RTL** (it flies home and lands).
+`run_pi.sh` turns Wi-Fi power-save off (the usual cause of such stalls) or tells you
+the command: `sudo iw dev wlan0 set power_save off`.
 
 ## Files
 
@@ -119,7 +128,8 @@ Expected on the PC: `🍓 Raspberry Pi drone is ready — starting all drones`,
 Options for `run_pi.sh`: `--start auto` (don't wait for START), `--no-detect`,
 `--detect-period 1`, `--save-frames 5` (save every 5th frame), `--altitude 12`,
 `--link-port 8990`, `--station-timeout 300` (max hover on the patch waiting for GO),
-`--survey-speed 3` (m/s along the rows).
+`--survey-speed 3` (m/s along the rows), `--yolo-threads 3` (YOLO runs at low
+priority on all cores but one, so the PX4 link always gets CPU).
 Ctrl+C lands the drone first (press Ctrl+C twice to quit at once).
 
 ## 5. See the pictures the Pi took
@@ -151,5 +161,6 @@ Other options:
 | Pi: `No camera frames` | PC camera relay not running (don't use `--no-camera-relay`), or the link is down (see the first row) |
 | Pi: `Still waiting for START` | The PC is still starting, or an old PC version without `pi_link_bridge.py` |
 | `installed files are damaged`, `UnicodeDecodeError`, `Segmentation fault` | SD card is corrupting data: use a good SanDisk/Samsung card and reinstall |
+| Pi drone hovers mid-row, `No data from PX4 for ...s` | Wi-Fi stall: `sudo iw dev wlan0 set power_save off`, keep the Pi close to the router (or use a cable). It continues by itself when the link is back |
 | A build stops with `Killed` | Out of memory: `JOBS=1 bash install_pi.sh` |
 | `libGL.so.1: cannot open shared object file` | `sudo apt-get install -y libgl1 libglib2.0-0` |

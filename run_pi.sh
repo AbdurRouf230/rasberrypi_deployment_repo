@@ -23,6 +23,23 @@ source "${PI_WS:-$HOME/pi_ws}/install/setup.bash"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 export PYTHONUNBUFFERED=1
 
+# Wi-Fi power-save on the Pi pauses the uplink for seconds (even minutes): PX4 then gets no
+# setpoints and the drone just hovers. Switch it off (needs sudo; lasts until reboot).
+if command -v iw >/dev/null 2>&1; then
+    for dev in $(iw dev 2>/dev/null | awk '$1=="Interface"{print $2}'); do
+        if iw dev "$dev" get power_save 2>/dev/null | grep -q "on"; then
+            if sudo -n iw dev "$dev" set power_save off 2>/dev/null; then
+                echo "📶 Wi-Fi power-save turned OFF on $dev"
+            else
+                echo "⚠️  Wi-Fi power-save is ON on $dev — the drone can freeze in the air."
+                echo "    Run once after each boot:  sudo iw dev $dev set power_save off"
+            fi
+        else
+            echo "📶 Wi-Fi power-save is off on $dev"
+        fi
+    done
+fi
+
 PORT="${AGENT_PORT:-8888}"
 AGENT_PID=""
 if pgrep -f "MicroXRCEAgent udp4 -p $PORT" >/dev/null 2>&1; then

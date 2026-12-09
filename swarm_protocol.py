@@ -137,3 +137,21 @@ def plan_for_drone(plan: dict, index: int) -> Optional[dict]:
         "spawn_y": float(spawn["y"]),
         "waypoints_world": [(float(p[0]), float(p[1])) for p in points],
     }
+
+
+def whole_in_frame(hits, width: int = 640, height: int = 480, margin: int = 3) -> list:
+    """Keep only detections fully inside the picture.
+
+    A hit cut by the image border is usually a tree/field edge sliver (false box). A real
+    box is seen whole one frame later, so dropping edge hits costs nothing.
+    """
+    keep = []
+    for hit in hits or []:
+        box = hit.get("bbox") if isinstance(hit, dict) else None
+        if not box or len(box) != 4:
+            keep.append(hit)
+            continue
+        x1, y1, x2, y2 = (float(v) for v in box)
+        if x1 > margin and y1 > margin and x2 < width - margin and y2 < height - margin:
+            keep.append(hit)
+    return keep

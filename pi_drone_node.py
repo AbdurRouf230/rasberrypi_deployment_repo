@@ -40,6 +40,7 @@ import csv
 import io
 import json
 import math
+import os
 import socket
 import sys
 import threading
@@ -81,6 +82,10 @@ CONFLICT_DELAY_S = 3.0
 OTHERS_FRESH_S = 3.0
 WAYPOINT_TOLERANCE_M = 2.5
 WAYPOINT_TIMEOUT_S = 180.0
+MIN_YOLO_REST_S = 0.3        # CPU rest between YOLO frames (Pi: ~1.2 s per frame)
+CARROT_MAX_LEAD_M = 6.0      # the row setpoint waits for the drone if it falls this far behind
+PX4_GAP_WARN_S = 2.0
+REENGAGE_NAV_STATES = {0, 1, 2, 4}   # manual / altitude / position / hold (offboard-loss failsafe)         # log when no PX4 data arrives for this long
 
 
 def log(msg: str) -> None:
@@ -107,6 +112,7 @@ class PiLink(Node):
         self.box_found: dict | None = None
         self.status = "waiting_px4"
         self.position_valid = False
+        self.last_px4_rx = 0.0
 
         self._frame_lock = threading.Lock()
         self._latest_jpeg: bytes | None = None
@@ -253,6 +259,7 @@ class PiLink(Node):
 
     def _on_local_position(self, msg: VehicleLocalPosition):
         self.position_valid = bool(msg.xy_valid and msg.z_valid)
+        self.last_px4_rx = time.time()
 
     # ── outgoing ─────────────────────────────────────────────────────────
     def latest_frame(self) -> tuple[bytes | None, int]:
@@ -331,6 +338,8 @@ class PiMission:
         self.args = args
         self.capture_dir = capture_dir
         self.stop = threading.Event()
+        self._offboard_lost_at = None
+        self._offboard_try_at = 0.0
 
     # flags
     def aborted(self) -> bool:
@@ -488,6 +497,33 @@ class PiMission:
             self._wait_reached(home[0], home[1], honor_recall=False)
         self._land()
 
+    def _keep_offboard(self):
+        """Put PX4 back in OFFBOARD if it left it while flying.
+
+        If the link PX4 <-> agent on this Pi stalls (Wi-Fi gap, CPU overload), PX4 stops
+        getting setpoints, leaves OFFBOARD and hovers (failsafe). When the link is back it
+        stays in that mode and ignores our setpoints, so the drone would hang there.
+        """
+        ctrl = self.ctrl
+        now = time.time()
+        if ctrl.is_offboard():
+            if self._offboard_lost_at is not None:
+                log(f"✅ OFFBOARD back after {now - self._offboard_lost_at:.0f}s — continuing the mission")
+                self._offboard_lost_at = None
+            return
+        if not ctrl.is_armed() or abs(ctrl.current_z) < 1.0 or self.stop.is_set():
+            return
+        if ctrl.nav_state not in REENGAGE_NAV_STATES:
+            return   # PX4 is in RTL / LAND (e.g. sent by the PC as a safety net): let it fly home
+        if self._offboard_lost_at is None:
+            self._offboard_lost_at = now
+            log(f"⚠️  PX4 left OFFBOARD (nav={ctrl.nav_state}) — the PX4 link stalled? Re-engaging OFFBOARD")
+        if now - self._offboard_try_at >= 1.0:
+            self._offboard_try_at = now
+            if not ctrl.active:
+                ctrl.start_streaming()
+            ctrl.engage_offboard()
+
     def _wait_for_go(self) -> bool:
         """Hover at the patch start until the PC says all drones are on their patches."""
         link, ctrl = self.link, self.ctrl
@@ -505,6 +541,7 @@ class PiMission:
                                  if d.get("status") not in sp.STATION_STATUSES and d.get("status"))
                 log("⏳ Still waiting for GO" + (f" (not on patch yet: {', '.join(waiting)})" if waiting else ""))
                 last = time.time()
+            self._keep_offboard()
             rclpy.spin_once(ctrl, timeout_sec=0.0)   # keep streaming the hover setpoint,
             time.sleep(0.02)                         # but leave the spin lock free for the link node
         return True
@@ -543,12 +580,22 @@ class PiMission:
         dx, dy = north - sx, east - sy
         dist = math.hypot(dx, dy)
         ctrl.go_to(sx, sy, z)                      # start streaming at the current point, survey altitude
-        t0 = time.time()
+        done = 0.0                                 # metres of the row covered by the setpoint
+        last = time.time()
         while rclpy.ok():
             if self.aborted() or self.recalled():
                 ctrl.hold()                         # stop here; the caller returns to base
                 return False
-            f = 1.0 if dist < 0.01 else min(1.0, speed * (time.time() - t0) / dist)
+            self._keep_offboard()
+            now = time.time()
+            cx, cy = sx + dx * (done / dist if dist > 0.01 else 1.0), sy + dy * (done / dist if dist > 0.01 else 1.0)
+            lag = math.hypot(ctrl.current_x - cx, ctrl.current_y - cy)
+            # Move the setpoint on only while the drone keeps up (not during a PX4 link gap /
+            # failsafe hover), so no part of the row is skipped.
+            if lag < CARROT_MAX_LEAD_M and ctrl.is_offboard():
+                done = min(dist, done + speed * (now - last))
+            last = now
+            f = 1.0 if dist < 0.01 else done / dist
             # Same fields go_to() sets, updated quietly 10x per second (go_to logs every call).
             ctrl._hold_x, ctrl._hold_y, ctrl.takeoff_alt = sx + dx * f, sy + dy * f, z
             rclpy.spin_once(ctrl, timeout_sec=0.1)
@@ -561,6 +608,7 @@ class PiMission:
         while time.time() < end and rclpy.ok():
             if self.aborted() or (honor_recall and self.recalled()):
                 return False
+            self._keep_offboard()
             rclpy.spin_once(self.ctrl, timeout_sec=0.1)
             if self.ctrl.reached_position(north, east, WAYPOINT_TOLERANCE_M):
                 return True
@@ -574,7 +622,7 @@ class PiMission:
         log("🛬 Landing...")
         try:
             if ctrl.is_armed() or abs(ctrl.current_z) > 0.4:
-                if abs(ctrl.current_z) > 1.0:
+                if abs(ctrl.current_z) > 1.0 and ctrl.is_offboard():
                     ctrl.go_to(ctrl.current_x, ctrl.current_y, -0.6)
                     end = time.time() + 20.0
                     while time.time() < end and rclpy.ok():
@@ -624,7 +672,7 @@ class BoxWatcher(threading.Thread):
     """
 
     def __init__(self, link: PiLink, ctrl: DroneController, capture_dir: Path, enabled: bool,
-                 period_s: float, save_every: int = 1):
+                 period_s: float, save_every: int = 1, threads: int = 0):
         super().__init__(name="box_watcher", daemon=True)
         self.link = link
         self.ctrl = ctrl
@@ -632,6 +680,7 @@ class BoxWatcher(threading.Thread):
         self.enabled = enabled
         self.period_s = period_s
         self.save_every = max(0, int(save_every))
+        self.threads = max(0, int(threads))
         self.frames_dir = capture_dir / "yolo_frames"
         self.csv_path = capture_dir / "yolo_log.csv"
         self.stop_event = threading.Event()
@@ -674,12 +723,25 @@ class BoxWatcher(threading.Thread):
             return
         import numpy as np
         from PIL import Image as PILImage
+        # YOLO must never starve the PX4 link (MicroXRCEAgent) or the flight loop:
+        # low priority (this thread and the torch threads it starts) and one core left free.
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+        threads = self.threads or max(1, (os.cpu_count() or 4) - 1)
+        try:
+            import torch
+            torch.set_num_threads(threads)
+        except Exception:
+            pass
         t0 = time.time()
         try:   # the first inference is slow (~10 s on a Pi): do it now, not over the box
             box_detector.detect_image(np.zeros((480, 640, 3), dtype=np.uint8), use_yolo=True)
         except Exception:
             pass
-        log(f"🧠 YOLO ready: {box_detector.yolo_status()} (warm-up {time.time() - t0:.1f}s)")
+        log(f"🧠 YOLO ready: {box_detector.yolo_status()} (warm-up {time.time() - t0:.1f}s, "
+            f"{threads} CPU thread(s), low priority)")
 
         self.frames_dir.mkdir(parents=True, exist_ok=True)
         log(f"📷 YOLO frames are saved in {self.frames_dir}")
@@ -719,7 +781,11 @@ class BoxWatcher(threading.Thread):
             if frames == 1 or frames % 10 == 0:
                 log(f"🧠 YOLO frame {frames}: {len(hits)} hit(s) in {dt * 1000:.0f} ms "
                     f"(saved in {self.frames_dir.name}/)")
-            if box_detector.detections_are_target(hits):
+            whole = sp.whole_in_frame(hits, rgb.shape[1], rgb.shape[0])
+            if hits and not box_detector.detections_are_target(whole) and box_detector.detections_are_target(hits):
+                log(f"🧠 YOLO frame {frames}: box-like hit cut by the image edge — ignored (needs the whole box)")
+            if box_detector.detections_are_target(whole):
+                hits = whole
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 dest = self.capture_dir / f"yolo_hit_{stamp}_bbox.png"
                 try:
@@ -730,7 +796,7 @@ class BoxWatcher(threading.Thread):
                 best = max(hits, key=lambda h: h.get("confidence", 0))
                 log(f"📦 BOX DETECTED on the Pi (conf {best.get('confidence', 0):.2f}) — "
                     f"/swarm/box_found sent, returning to base. Image: {dest}")
-            self.stop_event.wait(max(0.0, self.period_s - dt))
+            self.stop_event.wait(max(MIN_YOLO_REST_S, self.period_s - dt))
 
 
 # ═══ main ═════════════════════════════════════════════════════════════════
@@ -763,6 +829,8 @@ def main() -> int:
                              "to check every spot (default 3; 0 = PX4 full speed)")
     parser.add_argument("--no-detect", action="store_true", help="Do not run YOLO on the Pi")
     parser.add_argument("--detect-period", type=float, default=1.0, help="Seconds between YOLO runs")
+    parser.add_argument("--yolo-threads", type=int, default=0,
+                        help="CPU threads for YOLO (default: all cores but one, so PX4 link keeps running)")
     parser.add_argument("--linger", type=float, default=10.0, help="Seconds to keep publishing after landing")
     args = parser.parse_args()
 
@@ -792,7 +860,8 @@ def main() -> int:
     if args.link_port:
         link.start_udp(args.link_port)
     mission = PiMission(ctrl, link, args, capture_dir)
-    watcher = BoxWatcher(link, ctrl, capture_dir, not args.no_detect, args.detect_period, args.save_frames)
+    watcher = BoxWatcher(link, ctrl, capture_dir, not args.no_detect, args.detect_period, args.save_frames,
+                         args.yolo_threads)
 
     log(f"🍓 Raspberry Pi drone node for /px4_{index} (captures: {capture_dir})")
     flight = threading.Thread(target=mission.run, name="pi_mission", daemon=True)
@@ -800,10 +869,19 @@ def main() -> int:
     watcher.start()
 
     finished_at = None
+    gap_since = None
     try:
         while rclpy.ok():
             rclpy.spin_once(link, timeout_sec=0.05)
             rclpy.spin_once(ctrl, timeout_sec=0.0)
+            if link.last_px4_rx:   # PX4 data watchdog (link PC <-> agent on this Pi)
+                silent = time.time() - link.last_px4_rx
+                if silent > PX4_GAP_WARN_S and gap_since is None:
+                    gap_since = link.last_px4_rx
+                    log(f"⚠️  No data from PX4 for {silent:.0f}s (Wi-Fi gap or Pi CPU overloaded?)")
+                elif silent <= PX4_GAP_WARN_S and gap_since is not None:
+                    log(f"📶 PX4 data back after a {link.last_px4_rx - gap_since:.0f}s gap")
+                    gap_since = None
             if not flight.is_alive():
                 finished_at = finished_at or time.time()
                 if time.time() - finished_at >= args.linger:
