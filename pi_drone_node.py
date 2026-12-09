@@ -441,9 +441,11 @@ class PiMission:
             link.status = "failed"
             self._land()
             return
-        end = time.time() + 30.0
-        while time.time() < end and abs(ctrl.current_z) < altitude - 1.0 and not self.aborted():
-            time.sleep(0.2)
+        # Same as the PC drones: leave for the patch 2 s after take-off and climb on the way,
+        # so the take-off order (Pi first, then the PC drones every 3 s) stays in step.
+        end = time.time() + 2.0
+        while time.time() < end and not self.aborted():
+            time.sleep(0.1)
 
         # 5. Fly to my patch (first waypoint), full speed
         link.status = "transit"

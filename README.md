@@ -19,11 +19,14 @@ any network settings.
 ## What happens in a flight
 
 1. The PC sends the plan. The Pi answers `ready` when PX4 and the plan are both OK.
-2. The PC waits for the Pi, then sends **one START**. The drones take off one
-   after another (drone0 at +0 s, drone1 at +3 s, ... drone5 at +15 s) and each
-   flies to the **start of its own patch** and hovers there.
+2. The PC waits for the Pi, then sends **one START**. The Pi drone takes off
+   first; the PC drones follow, counted from the Pi's real take-off (drone1 +3 s,
+   ... drone5 +15 s). Each leaves 2 s after take-off, flies to the **start of its
+   own patch** and hovers there.
 3. When **all 6** are on their patches, the PC sends **GO**: all drones start
-   their survey rows **together**. YOLO looks for the box only in this phase.
+   their survey rows **together and at the same speed, 3 m/s** (Pi `--survey-speed`,
+   PC `POLLINATION_SURVEY_SPEED`), slow enough for sharp YOLO pictures. YOLO
+   looks for the box only in this phase.
    The Pi runs YOLO on drone 0's camera and saves every checked frame.
 4. When **any** drone sees the box, it tells the others, and **all 6 return to
    base and land**. A YOLO hit cut by the picture border is ignored (tree/field
