@@ -35,7 +35,10 @@ any network settings.
 (nothing is skipped). If the Pi drone does not get closer to home for 20 s after
 the box is found, the PC switches PX4 itself to **RTL** (it flies home and lands).
 `run_pi.sh` turns Wi-Fi power-save off (the usual cause of such stalls) or tells you
-the command: `sudo iw dev wlan0 set power_save off`.
+the command: `sudo apt-get install -y iw` (once), then `sudo iw dev wlan0 set power_save off`.
+The PC also turns PX4's XRCE clock sync off for the Pi drone (`UXRCE_DDS_SYNCT=0`):
+that sync needs replies under 10 ms, which Wi-Fi often can't give, and then the Pi
+drone never connects (PC relay shows equal PX4->Pi and Pi->PX4 counts).
 
 ## Files
 

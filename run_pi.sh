@@ -38,6 +38,9 @@ if command -v iw >/dev/null 2>&1; then
             echo "📶 Wi-Fi power-save is off on $dev"
         fi
     done
+else
+    echo "⚠️  'iw' is not installed, so Wi-Fi power-save can't be checked. Install it once:"
+    echo "    sudo apt-get install -y iw && sudo iw dev wlan0 set power_save off"
 fi
 
 PORT="${AGENT_PORT:-8888}"
