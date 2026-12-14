@@ -21,7 +21,11 @@ What this node does
     and publishes /swarm/box_found on a hit; any box_found recalls it to base;
     every checked frame is saved in captures/<run>/drone<i+1>/yolo_frames/;
   * waits for START from the PC so the 6 drones take off one after another,
-    and obeys rtb / land.
+    and obeys rtb / land;
+  * AREA MAP mission (plan "mission": "area_map", PC: run_area_map.py --pi-ip ...):
+    no YOLO; flies its rows and takes level pictures by distance, each matched to the
+    pose at the frame's render time (pi_map_capture.py), saves them and sends them to
+    the PC, which stitches all 6 drones into one field picture.
 
 Plan, START, camera frames and box alerts also travel over a direct UDP link
 to the PC (swarm_udp.py, port 8990), so everything works with WSL NAT, where
@@ -59,12 +63,13 @@ apply_protobuf_compat()
 
 import rclpy  # noqa: E402
 from rclpy.node import Node  # noqa: E402
-from px4_msgs.msg import VehicleLocalPosition  # noqa: E402
+from px4_msgs.msg import VehicleAttitude, VehicleLocalPosition  # noqa: E402
 from sensor_msgs.msg import CompressedImage  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 
 import swarm_protocol as sp  # noqa: E402
 import swarm_udp as su  # noqa: E402
+import pi_map_capture as pmc  # noqa: E402
 from drone_controller import PX4_QOS, DroneController  # noqa: E402
 from ros_thread_spin import install_thread_safe_spin  # noqa: E402
 
@@ -116,7 +121,14 @@ class PiLink(Node):
 
         self._frame_lock = threading.Lock()
         self._latest_jpeg: bytes | None = None
+        self._latest_stamp: float | None = None     # PC wall-clock render time of the frame
+        self._latest_arrived = 0.0
         self.frame_count = 0
+        self.map_mode = False                       # area-map mission: no YOLO, map pictures
+        self.map_sender = None
+        self.poses = pmc.PoseHistory()
+        self.clock = pmc.ClockSync()
+        self._tsync_at = 0.0
         self.others: dict[str, dict] = {}
 
         self._state_pub = self.create_publisher(String, sp.swarm_state_topic(index), sp.STATE_QOS)
@@ -131,6 +143,10 @@ class PiLink(Node):
         self.create_subscription(
             VehicleLocalPosition, f"/px4_{index}/fmu/out/vehicle_local_position_v1",
             self._on_local_position, PX4_QOS,
+        )
+        self.create_subscription(
+            VehicleAttitude, f"/px4_{index}/fmu/out/vehicle_attitude",
+            lambda m: self.poses.add_q(time.time(), m.q), PX4_QOS,
         )
         self.create_timer(0.5, self.publish_state)
 
@@ -169,9 +185,16 @@ class PiLink(Node):
             self.udp_rx += 1
             if parsed[0] == "image":
                 if parsed[1] == self.index:
-                    self._set_frame(parsed[2])
+                    self._set_frame(parsed[2], parsed[3] if len(parsed) > 3 else None)
                 continue
             _, kind, data = parsed
+            if kind == "tsync":
+                self.clock.on_reply(data)
+                continue
+            if kind == "mapshot_ack":
+                if self.map_sender is not None:
+                    self.map_sender.ack(data)
+                continue
             if kind == "assignment":
                 self.apply_assignment(data)
             elif kind == "command":
@@ -202,7 +225,9 @@ class PiLink(Node):
         if self.my_plan != mine:
             self.my_plan = mine
             self.plan_source = "topic"
-            log(f"📋 Plan received from PC: area {mine['area']} rows {mine['first_row']}-{mine['last_row']} "
+            self.map_mode = mine.get("mission") == "area_map"
+            what = "AREA MAP" if self.map_mode else "area"
+            log(f"📋 Plan received from PC: {what} {mine['area']} rows {mine['first_row']}-{mine['last_row']} "
                 f"({len(mine['waypoints_world']) } waypoints, {mine['altitude_m']} m)")
 
     def _on_command(self, msg: String):
@@ -252,19 +277,27 @@ class PiLink(Node):
     def _on_camera(self, msg: CompressedImage):
         self._set_frame(bytes(msg.data))
 
-    def _set_frame(self, jpeg: bytes):
+    def _set_frame(self, jpeg: bytes, stamp: float | None = None):
         with self._frame_lock:
             self._latest_jpeg = jpeg
+            self._latest_stamp = stamp
+            self._latest_arrived = time.time()
             self.frame_count += 1
 
     def _on_local_position(self, msg: VehicleLocalPosition):
         self.position_valid = bool(msg.xy_valid and msg.z_valid)
         self.last_px4_rx = time.time()
+        self.poses.add_pos(self.last_px4_rx, msg.x, msg.y, msg.z)
 
     # ── outgoing ─────────────────────────────────────────────────────────
     def latest_frame(self) -> tuple[bytes | None, int]:
         with self._frame_lock:
             return self._latest_jpeg, self.frame_count
+
+    def latest_frame_stamped(self):
+        """-> (jpeg, count, PC render time or None, arrival time on the Pi)"""
+        with self._frame_lock:
+            return self._latest_jpeg, self.frame_count, self._latest_stamp, self._latest_arrived
 
     def world_xy(self, north: float, east: float):
         if not self.my_plan:
@@ -292,6 +325,9 @@ class PiLink(Node):
         msg.data = sp.encode(payload)
         self._state_pub.publish(msg)
         self._udp_send("state", payload)
+        if time.time() - self._tsync_at >= 1.0:      # clock offset to the PC (map picture poses)
+            self._tsync_at = time.time()
+            self._udp_send("tsync", self.clock.ping_payload())
         # Our own box alert is repeated every second over UDP until the run ends (like a latched topic).
         box = self.box_found
         if box and box.get("finder") == self.name and time.time() - getattr(self, "_box_sent_udp_at", 0) >= 1.0:
@@ -467,11 +503,14 @@ class PiMission:
             go = self._wait_for_go()
 
         # 7. Survey rows, all drones together
-        if go:
+        if go and link.map_mode:
+            link.status = "survey"
+            reached = self._map_rows(waypoints, -altitude, plan)
+        elif go:
             link.status = "survey"
             log(f"🔎 Survey: {len(waypoints) - 1} more waypoint(s) at {self.args.survey_speed:g} m/s, YOLO on")
         for n, (north, east) in enumerate(waypoints):
-            if n == 0:
+            if n == 0 or link.map_mode:
                 continue
             if not go or self.aborted() or self.recalled():
                 break
@@ -498,6 +537,46 @@ class PiMission:
             ctrl.go_to(home[0], home[1], -altitude)
             self._wait_reached(home[0], home[1], honor_recall=False)
         self._land()
+
+    def _map_rows(self, waypoints, z: float, plan: dict) -> int:
+        """AREA MAP: fly the rows (pairs of waypoints) and take pictures along them."""
+        ctrl, link = self.ctrl, self.link
+        speed = float((plan.get("map") or {}).get("speed_m_s") or self.args.survey_speed or 3.0)
+        mc = pmc.MapCapture(link, ctrl, self.capture_dir, plan, log)
+        link.map_sender = mc.sender
+        self.map_capture = mc
+        n_rows = len(waypoints) // 2
+        first = int(plan.get("first_row") or 1)
+        offset, delay = link.clock.best()
+        log(f"🗺️  AREA MAP: {n_rows} row(s) at {speed:g} m/s, picture every ~{mc.interval(z):.1f} m "
+            f"(clock offset PC-Pi {offset * 1000:+.0f} ms, link {delay * 1000:.0f} ms)")
+
+        def spin():
+            self._keep_offboard()
+            rclpy.spin_once(ctrl, timeout_sec=0.05)
+
+        def stop():
+            return self.aborted() or self.recalled()
+
+        reached = 1
+        for r in range(n_rows):
+            (an, ae), (bn, be) = waypoints[2 * r], waypoints[2 * r + 1]
+            row_no = first + r
+            if r > 0 and not self._fly_slow(an, ae, z, speed):      # over to the next row
+                break
+            mc.settle_shoot((an, ae), row_no, "row_start", spin, stop)
+            mc.begin_row((an, ae), (bn, be), row_no)
+            ok = self._fly_slow(bn, be, z, speed, on_tick=mc.tick)
+            shots = mc.end_row()
+            if not ok:
+                break
+            mc.settle_shoot((bn, be), row_no, "row_end", spin, stop)
+            reached += 2 if r else 1
+            log(f"✅ Row {row_no} done: {shots + 2} pictures")
+            if stop():
+                break
+        log(f"🗺️  {mc.summary()}")
+        return reached
 
     def _keep_offboard(self):
         """Put PX4 back in OFFBOARD if it left it while flying.
@@ -571,7 +650,7 @@ class PiMission:
             return None
         return z
 
-    def _fly_slow(self, north: float, east: float, z: float, speed: float) -> bool:
+    def _fly_slow(self, north: float, east: float, z: float, speed: float, on_tick=None) -> bool:
         """Fly a survey row at `speed` m/s: the position setpoint (carrot) slides along the row.
 
         PX4 offboard position control alone flies at full speed (~12 m/s); then the camera
@@ -600,7 +679,9 @@ class PiMission:
             f = 1.0 if dist < 0.01 else done / dist
             # Same fields go_to() sets, updated quietly 10x per second (go_to logs every call).
             ctrl._hold_x, ctrl._hold_y, ctrl.takeoff_alt = sx + dx * f, sy + dy * f, z
-            rclpy.spin_once(ctrl, timeout_sec=0.1)
+            rclpy.spin_once(ctrl, timeout_sec=0.05 if on_tick else 0.1)
+            if on_tick is not None:
+                on_tick()
             if f >= 1.0:
                 break
         return self._wait_reached(north, east)
@@ -752,7 +833,8 @@ class BoxWatcher(threading.Thread):
         warned_no_frames = False
         survey_since = None
         while not self.stop_event.is_set():
-            surveying = self.link.status == "survey" and abs(self.ctrl.current_z) > 3.0
+            surveying = (self.link.status == "survey" and abs(self.ctrl.current_z) > 3.0
+                         and not self.link.map_mode)
             if not surveying or self.link.box_found is not None:
                 survey_since = None
                 self.stop_event.wait(0.5)
@@ -886,7 +968,8 @@ def main() -> int:
                     gap_since = None
             if not flight.is_alive():
                 finished_at = finished_at or time.time()
-                if time.time() - finished_at >= args.linger:
+                sending = link.map_sender.pending() if link.map_sender else 0
+                if time.time() - finished_at >= args.linger and (not sending or time.time() - finished_at > 90):
                     break
     except KeyboardInterrupt:
         log("🛑 Ctrl+C — landing first (Ctrl+C again to quit immediately)")
@@ -911,6 +994,8 @@ def main() -> int:
     log(f"Done. Final status: {link.status}")
     log(f"📷 Camera frames received: {link.frame_count} | YOLO ran on {watcher.frames} frame(s), "
         f"{watcher.hits_total} with a box | box found by: {(link.box_found or {}).get('finder', 'nobody')}")
+    if getattr(mission, "map_capture", None) is not None:
+        log(f"🗺️  {mission.map_capture.summary()}")
     log(f"📁 Pictures: {capture_dir}   (view them: bash show_captures.sh)")
     return 0 if link.status in ("landed", "done_on_ground") else 1
 

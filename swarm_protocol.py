@@ -27,6 +27,7 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 ASSIGNMENT_TOPIC = "/swarm/assignment"   # PC -> Pi : survey plan (latched)
 COMMAND_TOPIC = "/swarm/command"         # PC -> Pi : start / rtb / land (latched)
 BOX_FOUND_TOPIC = "/swarm/box_found"     # both ways: first YOLO hit recalls fleet (latched)
+MAP_SHOT_TOPIC = "/swarm/map_shot"       # Pi -> PC (via pi_link_bridge): area-map picture + pose
 
 
 def swarm_state_topic(index: int) -> str:
@@ -63,6 +64,13 @@ CAMERA_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
+)
+
+# Area-map pictures: every one must arrive (the bridge acks them, the Pi resends).
+MAP_SHOT_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=200,
 )
 
 # ── Statuses the Pi drone reports in swarm_state["status"] ────────────────
@@ -136,6 +144,10 @@ def plan_for_drone(plan: dict, index: int) -> Optional[dict]:
         "spawn_x": float(spawn["x"]),
         "spawn_y": float(spawn["y"]),
         "waypoints_world": [(float(p[0]), float(p[1])) for p in points],
+        # area-map survey (mission "area_map"): rows + picture settings; "box" = box search
+        "mission": plan.get("mission", "box"),
+        "map": plan.get("map"),
+        "pad_top": float(patch.get("pad_top", 0.0) or 0.0),
     }
 
 

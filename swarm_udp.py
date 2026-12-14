@@ -20,7 +20,9 @@ then small messages (status) arrive but the plan and camera frames never do.
 
 Datagram: b"SWK" + header(msg id, chunk index, chunk count) + part of the body
 Body:     b"J" + JSON {"t": kind, "d": data}   kind: assignment command box state hello
-          b"I" + drone index (1 byte) + JPEG    camera frame
+                                                 tsync (clock offset) mapshot / mapshot_ack
+          b"I" + drone index (1 byte) + JPEG    camera frame (old, no time stamp)
+          b"T" + drone index (1 byte) + render time (float64, PC wall clock) + JPEG
 """
 
 from __future__ import annotations
@@ -60,9 +62,14 @@ def pack_json(kind: str, data: dict) -> list[bytes]:
     return _chunks(b"J" + json.dumps({"t": kind, "d": data}, separators=(",", ":")).encode("utf-8"))
 
 
-def pack_image(index: int, frame_id: int, jpeg: bytes) -> list[bytes]:
-    """-> list of datagrams (frame_id is unused, kept for compatibility)."""
-    return _chunks(b"I" + bytes([index & 0xFF]) + jpeg)
+_STAMP = struct.Struct("!d")
+
+
+def pack_image(index: int, frame_id: int, jpeg: bytes, stamp: float | None = None) -> list[bytes]:
+    """-> list of datagrams. stamp = PC wall-clock time the frame was rendered (frame_id unused)."""
+    if stamp is None:
+        return _chunks(b"I" + bytes([index & 0xFF]) + jpeg)
+    return _chunks(b"T" + bytes([index & 0xFF]) + _STAMP.pack(float(stamp)) + jpeg)
 
 
 def send_all(sock: socket.socket, packets: list[bytes], addr) -> int:
@@ -115,7 +122,7 @@ def is_old_version(packet: bytes) -> bool:
 
 
 def parse(packet: bytes, assembler: Assembler, source=None):
-    """-> ("json", kind, data) | ("image", index, jpeg) | None (incomplete or not ours)"""
+    """-> ("json", kind, data) | ("image", index, jpeg, stamp|None) | None (incomplete or not ours)"""
     body = assembler.add(packet, source)
     if not body:
         return None
@@ -128,5 +135,7 @@ def parse(packet: bytes, assembler: Assembler, source=None):
             return "json", str(msg.get("t", "")), msg["d"]
         return None
     if body[:1] == b"I" and len(body) >= 2:
-        return "image", body[1], body[2:]
+        return "image", body[1], body[2:], None
+    if body[:1] == b"T" and len(body) >= 2 + _STAMP.size:
+        return "image", body[1], body[2 + _STAMP.size:], _STAMP.unpack_from(body, 2)[0]
     return None

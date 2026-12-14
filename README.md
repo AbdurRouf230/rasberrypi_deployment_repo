@@ -52,6 +52,7 @@ drone never connects (PC relay shows equal PX4->Pi and Pi->PX4 counts).
 | `run_pi.sh` | Starts `MicroXRCEAgent udp4 -p 8888` (if needed) and the drone node. |
 | `pi_drone_node.py` | Flies drone 0: waits for PX4 + plan + START, takes off, flies to its patch, hovers until GO, flies its rows, returns, lands. Runs YOLO and shares box alerts. |
 | `show_captures.sh` | Summary of the pictures + a web page to see them from the PC. |
+| `pi_map_capture.py` | AREA MAP mission: level pictures along the rows, each matched to the drone pose at the frame's render time (clock offset to the PC measured over the link), saved here and sent to the PC for the field mosaic. |
 | `swarm_udp.py` | The PC ↔ Pi UDP link (identical copy on the PC). |
 | `swarm_protocol.py` | Topic names / QoS / frames (identical copy on the PC). |
 | `check_link.sh` | Link test: PX4 topics, data, swarm topics, camera. |
@@ -137,6 +138,14 @@ Options for `run_pi.sh`: `--start auto` (don't wait for START), `--no-detect`,
 `--survey-speed 3` (m/s along the rows), `--yolo-threads 3` (YOLO runs at low
 priority on all cores but one, so the PX4 link always gets CPU).
 Ctrl+C lands the drone first (press Ctrl+C twice to quit at once).
+
+**AREA MAP mission** (photograph the whole area, no box): same command on the Pi,
+`bash run_pi.sh --drone 0`. The PC decides the mission: there run
+`python3 run_area_map.py --px4-dir ~/PX4-Main/PX4-Autopilot --pi-ip <Pi IP>`.
+The Pi then prints `📋 Plan received from PC: AREA MAP ...`, flies its rows at 3 m/s
+(YOLO off), saves `captures/<run>/drone1/map_*.jpg` + `map_images.jsonl` and sends every
+picture to the PC (`🗺️ 86 map pictures (86 received by the PC, 0 lost) ...`); the PC
+stitches all 6 drones into `Remain_five_drone/captures/<run>/mosaic/field_mosaic.png`.
 
 ## 5. See the pictures the Pi took
 
