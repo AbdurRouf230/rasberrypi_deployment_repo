@@ -31,7 +31,8 @@ from pathlib import Path
 REST_BASE_Z = 0.24      # base_link above the pad when PX4 z = 0 (same as the PC side)
 CAMERA_UP = 0.10        # camera above base_link (x500_mono_cam_down)
 MAX_TILT_DEG = 6.0
-SETTLE_TIMEOUT_S = 6.0
+SETTLE_TIMEOUT_S = 6.0      # max wait for the level row-1 picture (taken BEFORE GO)
+ROW_END_HOLD_S = 1.5        # hover exactly this long at each row end (same as the PC drones)
 RESEND_S = 1.5
 MAX_TRIES = 25
 
@@ -233,7 +234,7 @@ class MapCapture:
         jpeg, t, (n, e, d, q) = got
         along = (n - row["s"][0]) * row["u"][0] + (e - row["s"][1]) * row["u"][1]
         if row["next"] is None:
-            row["next"] = self.interval(d) * 0.9
+            row["next"] = 0.0                                   # first picture right at the row start
         if row["next"] <= along < row["dist"] - 1.0:
             if self._shoot(jpeg, t, n, e, d, q, row["row"], "row"):
                 row["next"] = along + self.interval(d) * 0.9    # frames come ~4x/s: stay inside the overlap
@@ -243,24 +244,34 @@ class MapCapture:
         self._row = None
         return count
 
-    def settle_shoot(self, point, row_no: int, kind: str, spin, aborted) -> bool:
-        """Hover over a row end until level, then take one picture."""
+    def settle_shoot(self, point, row_no: int, kind: str, spin, aborted, hold_s=None) -> bool:
+        """Hover over `point` and take one level picture.
+
+        hold_s=None: until level (max SETTLE_TIMEOUT_S), used before GO.
+        hold_s=N: hover EXACTLY N seconds (row ends), same as the PC drones, so all
+        drones keep the same pace however late the Wi-Fi frames are.
+        """
         self.ctrl._hold_x, self.ctrl._hold_y = point
-        end = time.time() + SETTLE_TIMEOUT_S
-        last = None
+        end = time.time() + (hold_s if hold_s is not None else SETTLE_TIMEOUT_S)
+        best = None
+        shot = False
         while time.time() < end and not aborted():
             spin()
-            got = self._new_frame()
+            got = None if shot else self._new_frame()
             if got is None:
                 continue
             jpeg, t, (n, e, d, q) = got
-            last = got
-            if math.hypot(n - point[0], e - point[1]) < 1.0 and tilt_deg(q) < MAX_TILT_DEG / 2:
-                return self._shoot(jpeg, t, n, e, d, q, row_no, kind)
-        if last is not None:
-            jpeg, t, (n, e, d, q) = last
-            return self._shoot(jpeg, t, n, e, d, q, row_no, kind)
-        return False
+            near = math.hypot(n - point[0], e - point[1]) < 1.0
+            if near and (best is None or tilt_deg(q) < tilt_deg(best[2][3])):
+                best = got
+            if near and tilt_deg(q) < MAX_TILT_DEG / 2:
+                shot = self._shoot(jpeg, t, n, e, d, q, row_no, kind)
+                if shot and hold_s is None:
+                    return True
+        if not shot and best is not None:
+            jpeg, t, (n, e, d, q) = best
+            shot = self._shoot(jpeg, t, n, e, d, q, row_no, kind)
+        return shot
 
     def _shoot(self, jpeg, t, n, e, d, q, row_no, kind) -> bool:
         tilt = tilt_deg(q)

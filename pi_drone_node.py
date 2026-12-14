@@ -243,6 +243,7 @@ class PiLink(Node):
             self.start_delay_s = float(delays.get(self.name, data.get("delay_s", 0.0)) or 0.0)
             log(f"▶️  PC says START (my take-off slot: +{self.start_delay_s:.0f}s)")
         elif cmd == "survey" and not self.survey_go:
+            self.go_time = time.time()
             self.survey_go = True
             if not self.start_requested:
                 self.start_requested = True      # START was lost: take off now
@@ -499,6 +500,10 @@ class PiMission:
 
         # 6. Hover there until every drone is on its patch (PC sends GO)
         go = arrived and not (self.aborted() or self.recalled())
+        if go and link.map_mode:
+            # AREA MAP: first picture now, hovering, so the rows start right at GO
+            # together with the PC drones (Wi-Fi frames make it slower than on the PC)
+            self._map_capture_start(waypoints, plan)
         if go and self.args.start == "command":
             go = self._wait_for_go()
 
@@ -538,41 +543,54 @@ class PiMission:
             self._wait_reached(home[0], home[1], honor_recall=False)
         self._land()
 
+    def _map_spin(self):
+        self._keep_offboard()
+        rclpy.spin_once(self.ctrl, timeout_sec=0.05)
+
+    def _map_stop(self) -> bool:
+        return self.aborted() or self.recalled()
+
+    def _map_capture_start(self, waypoints, plan: dict):
+        """Before GO: set up the map pictures and take the first one at the row-1 start."""
+        mc = pmc.MapCapture(self.link, self.ctrl, self.capture_dir, plan, log)
+        self.link.map_sender = mc.sender
+        self.map_capture = mc
+        first = int(plan.get("first_row") or 1)
+        ok = mc.settle_shoot(waypoints[0], first, "row_start", self._map_spin, self._map_stop)
+        log(f"📸 First map picture at the start of row {first}: {'ok' if ok else 'not taken (no frame yet)'}")
+
     def _map_rows(self, waypoints, z: float, plan: dict) -> int:
         """AREA MAP: fly the rows (pairs of waypoints) and take pictures along them."""
         ctrl, link = self.ctrl, self.link
         speed = float((plan.get("map") or {}).get("speed_m_s") or self.args.survey_speed or 3.0)
-        mc = pmc.MapCapture(link, ctrl, self.capture_dir, plan, log)
-        link.map_sender = mc.sender
-        self.map_capture = mc
+        mc = getattr(self, "map_capture", None)
+        if mc is None:
+            mc = pmc.MapCapture(link, ctrl, self.capture_dir, plan, log)
+            link.map_sender = mc.sender
+            self.map_capture = mc
         n_rows = len(waypoints) // 2
         first = int(plan.get("first_row") or 1)
         offset, delay = link.clock.best()
         log(f"🗺️  AREA MAP: {n_rows} row(s) at {speed:g} m/s, picture every ~{mc.interval(z):.1f} m "
             f"(clock offset PC-Pi {offset * 1000:+.0f} ms, link {delay * 1000:.0f} ms)")
 
-        def spin():
-            self._keep_offboard()
-            rclpy.spin_once(ctrl, timeout_sec=0.05)
-
-        def stop():
-            return self.aborted() or self.recalled()
-
+        spin, stop = self._map_spin, self._map_stop
         reached = 1
         for r in range(n_rows):
             (an, ae), (bn, be) = waypoints[2 * r], waypoints[2 * r + 1]
             row_no = first + r
             if r > 0 and not self._fly_slow(an, ae, z, speed):      # over to the next row
                 break
-            mc.settle_shoot((an, ae), row_no, "row_start", spin, stop)
             mc.begin_row((an, ae), (bn, be), row_no)
             ok = self._fly_slow(bn, be, z, speed, on_tick=mc.tick)
             shots = mc.end_row()
             if not ok:
                 break
-            mc.settle_shoot((bn, be), row_no, "row_end", spin, stop)
+            # exactly ROW_END_HOLD_S at every row end, like the PC drones: same pace for all
+            end_ok = mc.settle_shoot((bn, be), row_no, "row_end", spin, stop, hold_s=pmc.ROW_END_HOLD_S)
             reached += 2 if r else 1
-            log(f"✅ Row {row_no} done: {shots + 2} pictures")
+            go_t = getattr(link, "go_time", None) or time.time()
+            log(f"✅ Row {row_no} done: {shots + int(end_ok)} pictures ({time.time() - go_t:.0f}s after GO)")
             if stop():
                 break
         log(f"🗺️  {mc.summary()}")
